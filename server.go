@@ -18,7 +18,7 @@ import (
 type SharedServer struct {
 	mu              sync.Mutex
 	server          *http.Server
-	buffer          *RRBuffer
+	store           *RRStore
 	instances       int
 	httpAddr        string
 	fstrmAddr       string
@@ -59,7 +59,7 @@ func GetOrCreateSharedServer(httpAddr, fstrmAddr string, certFile, keyFile, caFi
 
 	// Create new shared server
 	sharedServer = &SharedServer{
-		buffer:          NewRRBuffer(cleanupInterval),
+		store:           NewRRBuffer(cleanupInterval),
 		httpAddr:        httpAddr,
 		fstrmAddr:       fstrmAddr,
 		tlsConfig:       tlsConfig,

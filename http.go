@@ -99,7 +99,7 @@ func (s *SharedServer) handleRecords(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.buffer.Add(qname, qtype, records, expiry, req.Replace)
+	s.store.Add(qname, qtype, records, expiry, req.Replace)
 	operationsCount.WithLabelValues("add", "http", "success").Inc()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -166,7 +166,7 @@ func (s *SharedServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	deleted := s.buffer.DeleteRecords(qname, qtype, recordsToDelete)
+	deleted := s.store.DeleteRecords(qname, qtype, recordsToDelete)
 	operationsCount.WithLabelValues("remove", "http", "success").Inc()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -188,7 +188,7 @@ func (s *SharedServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":    "healthy",
-		"buffer_size": s.buffer.Size(),
+		"buffer_size": s.store.Size(),
 		"plugin":    "dynamicrecords",
 		"instances": s.instances,
 	})

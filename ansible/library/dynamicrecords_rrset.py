@@ -322,17 +322,17 @@ def check_health(api_url, client_cert, client_key, ca_cert, validate_certs, time
     """Check if the API is accessible"""
     url = f"{api_url}/health"
 
-    try:
-        response = requests.get(
-            url,
-            cert=(client_cert, client_key),
-            verify=ca_cert if validate_certs else False,
-            timeout=timeout
-        )
-        response.raise_for_status()
-        return True, response.json()
-    except:
-        return False, None
+#    try:
+    response = requests.get(
+        url,
+        cert=(client_cert, client_key),
+        verify=ca_cert if validate_certs else False,
+        timeout=timeout
+    )
+    response.raise_for_status()
+    return True, response.json()
+#    except:
+#        return False, None
 
 
 def run_module():

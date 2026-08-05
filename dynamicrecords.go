@@ -2,8 +2,13 @@ package dynamicrecords
 
 import (
 	"context"
+	"strings"
 
 	"github.com/coredns/coredns/plugin"
+	"github.com/coredns/coredns/plugin/metrics"
+	"github.com/coredns/coredns/plugin/pkg/log"
+	"github.com/coredns/coredns/plugin/pkg/nonwriter"
+	"github.com/coredns/coredns/request"
 	"github.com/miekg/dns"
 )
 
@@ -18,92 +23,63 @@ func (dr *DynamicRecords) Name() string {
 	return pluginName
 }
 
+type EnhancedRequest struct {
+	request.Request
+	res *dns.Msg
+}
+
 // ServeDNS implements the plugin.Handler interface
 func (dr *DynamicRecords) ServeDNS(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) (int, error) {
-	// Create a response writer wrapper to capture downstream responses
-	nw := &nonWriter{ResponseWriter: w, msg: new(dns.Msg)}
+	nw := nonwriter.New(w)
 
+	log.Infof("calling next plugin: %v with question: %#v", dr.Next, r.Question[0]) //: %v\n", r)
 	// Call downstream plugins
 	rcode, err := plugin.NextOrFailure(dr.Name(), dr.Next, ctx, nw, r)
-
-	// Get the response message from the nonWriter
-	msg := nw.msg
-
-	// Only process if downstream returned NODATA (rcode 0 with no answers) or NXDOMAIN (rcode 3)
-	shouldAppend := false
-	if msg != nil {
-		if (msg.Rcode == dns.RcodeSuccess && len(msg.Answer) == 0) || msg.Rcode == dns.RcodeNameError {
-			shouldAppend = true
-		}
+	if err != nil {
+		log.Errorf("downstream returned error: %v", err)
+		errorCount.WithLabelValues(metrics.WithServer(ctx)).Inc()
+		return rcode, err
 	}
-
-	if shouldAppend && len(r.Question) > 0 {
-		q := r.Question[0]
-
-		// Try to get records from shared buffer
-		records := dr.sharedServer.buffer.Get(q.Name, q.Qtype)
-
-		// Track buffer lookup result
-		rcodeStr := dns.RcodeToString[msg.Rcode]
-		if len(records) > 0 {
-			bufferLookupCount.WithLabelValues("hit", rcodeStr).Inc()
-		} else {
-			bufferLookupCount.WithLabelValues("miss", rcodeStr).Inc()
-		}
-
-		if len(records) > 0 {
-			// We have records to append, set rcode to success
-			msg.Rcode = dns.RcodeSuccess
-			msg.Answer = append(msg.Answer, records...)
-
-			// Ensure the response has the correct flags
-			msg.Response = true
-			msg.Authoritative = false
-			msg.RecursionAvailable = true
-
-			// Write the modified response
-			w.WriteMsg(msg)
-			return dns.RcodeSuccess, err
-		}
-	}
-
-	// If we didn't append anything, or if we shouldn't modify the response,
-	// pass through the original response
-	if msg != nil && nw.written {
-		// Response was already written by downstream or our logic above
+	if nw.Msg == nil {
+		log.Errorf("downstream returned empty answer")
+		errorCount.WithLabelValues(metrics.WithServer(ctx)).Inc()
 		return rcode, err
 	}
 
-	// Write the unmodified message if it hasn't been written yet
-	if msg != nil {
-		w.WriteMsg(msg)
+	req := EnhancedRequest{Request: request.Request{W: w, Req: r}}
+
+	//coredns caches QName()
+	qname := req.QName()
+
+	//but not Name() so we have to lowercase it ourselves for efficient lookups
+	normalizedQname := strings.ToLower(qname)
+
+	// Try to get records from shared buffer
+	records := dr.sharedServer.store.Get(normalizedQname, req.QType())
+	if len(records) == 0 {
+		bufferLookupCount.WithLabelValues("miss").Inc()
+		w.WriteMsg(nw.Msg)
+		return rcode, err
 	}
 
-	return rcode, err
-}
+	bufferLookupCount.WithLabelValues("hit").Inc()
 
-// nonWriter is a ResponseWriter that captures the response without writing it
-type nonWriter struct {
-	dns.ResponseWriter
-	msg     *dns.Msg
-	written bool
-}
-
-func (n *nonWriter) WriteMsg(m *dns.Msg) error {
-	n.msg = m.Copy()
-	n.written = true
-	// Don't actually write to the underlying writer yet
-	return nil
-}
-
-func (n *nonWriter) Write(b []byte) (int, error) {
-	// Parse the message from bytes if WriteMsg wasn't called
-	if n.msg == nil {
-		n.msg = new(dns.Msg)
-		if err := n.msg.Unpack(b); err != nil {
-			return 0, err
-		}
+	req.res = nw.Msg
+	if req.res == nil {
+		log.Debugf("downstream did not write a Msg")
+		req.res = new(dns.Msg)
+		req.res.SetReply(r)
+		req.res.Authoritative = true
+	} else {
+		log.Debugf("downstream returned Msg: %s", req.res)
 	}
-	n.written = true
-	return len(b), nil
+
+	// We have records to append, set rcode to success
+	req.res.Rcode = dns.RcodeSuccess
+	req.res.Answer = append(req.res.Answer, records...)
+
+	// Write the modified response
+	w.WriteMsg(req.res)
+	return dns.RcodeSuccess, err
+
 }

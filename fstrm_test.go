@@ -27,7 +27,7 @@ func TestProcessFstrmFrame_Add(t *testing.T) {
 		t.Error("expected non-empty success message")
 	}
 
-	records := s.buffer.Get("svc.example.com.", dns.TypeA)
+	records := s.store.Get("svc.example.com.", dns.TypeA)
 	if len(records) != 1 {
 		t.Fatalf("buffer: got %d records, want 1", len(records))
 	}
@@ -47,7 +47,7 @@ func TestProcessFstrmFrame_AddMultiple(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	records := s.buffer.Get("multi.example.com.", dns.TypeA)
+	records := s.store.Get("multi.example.com.", dns.TypeA)
 	if len(records) != 2 {
 		t.Fatalf("buffer: got %d records, want 2", len(records))
 	}
@@ -64,7 +64,7 @@ func TestProcessFstrmFrame_DefaultTTLApplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	recs := s.buffer.Get("ttl.example.com.", dns.TypeA)
+	recs := s.store.Get("ttl.example.com.", dns.TypeA)
 	if recs == nil {
 		t.Fatal("record not found in buffer")
 	}
@@ -84,7 +84,7 @@ func TestProcessFstrmFrame_AddWithExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if s.buffer.Get("exp.example.com.", dns.TypeA) == nil {
+	if s.store.Get("exp.example.com.", dns.TypeA) == nil {
 		t.Error("record not found in buffer")
 	}
 }
@@ -109,7 +109,7 @@ func TestProcessFstrmFrame_Delete(t *testing.T) {
 	if msg == "" {
 		t.Error("expected non-empty success message")
 	}
-	if s.buffer.Get("del.example.com.", dns.TypeA) != nil {
+	if s.store.Get("del.example.com.", dns.TypeA) != nil {
 		t.Error("record still present after delete")
 	}
 }
@@ -273,7 +273,7 @@ func TestHandleFstrmConn_AckNack(t *testing.T) {
 	}
 
 	// Verify the valid record was actually buffered.
-	if recs := s.buffer.Get("conn.example.com.", dns.TypeA); len(recs) != 1 {
+	if recs := s.store.Get("conn.example.com.", dns.TypeA); len(recs) != 1 {
 		t.Errorf("buffer: got %d records for conn.example.com./A, want 1", len(recs))
 	}
 

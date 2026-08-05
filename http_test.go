@@ -12,7 +12,7 @@ import (
 // handler unit tests (no TLS, no listener).
 func newTestServer() *SharedServer {
 	return &SharedServer{
-		buffer:     NewRRBuffer(0),
+		store:     NewRRBuffer(0),
 		defaultTTL: 300,
 	}
 }

@@ -16,10 +16,10 @@ type RREntry struct {
 	Expiry  time.Time
 }
 
-// RRBuffer is a thread-safe in-memory buffer for DNS records.
+// RRStore is a thread-safe in-memory buffer for DNS records.
 // Each (qname, qtype) key maps to an ordered slice of batches; each batch
 // was created by a single Add() call and carries its own expiry.
-type RRBuffer struct {
+type RRStore struct {
 	mu              sync.RWMutex
 	entries         map[string]map[uint16][]*RREntry // map[qname]map[qtype][]batch
 	cleanupInterval time.Duration
@@ -28,11 +28,11 @@ type RRBuffer struct {
 // NewRRBuffer creates a new RRBuffer. cleanupInterval controls how often the
 // background goroutine scans for and removes expired batches; 0 uses the
 // default of 60 seconds.
-func NewRRBuffer(cleanupInterval time.Duration) *RRBuffer {
+func NewRRBuffer(cleanupInterval time.Duration) *RRStore {
 	if cleanupInterval <= 0 {
 		cleanupInterval = 60 * time.Second
 	}
-	buf := &RRBuffer{
+	buf := &RRStore{
 		entries:         make(map[string]map[uint16][]*RREntry),
 		cleanupInterval: cleanupInterval,
 	}
@@ -49,7 +49,7 @@ func NewRRBuffer(cleanupInterval time.Duration) *RRBuffer {
 // same name and type (e.g. for ACME DNS-01 wildcard challenges).
 // When replace is true, all existing batches for (qname, qtype) are discarded
 // and replaced by this single new batch.
-func (b *RRBuffer) Add(qname string, qtype uint16, records []dns.RR, expiry time.Time, replace bool) {
+func (b *RRStore) Add(qname string, qtype uint16, records []dns.RR, expiry time.Time, replace bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -76,7 +76,7 @@ func (b *RRBuffer) Add(qname string, qtype uint16, records []dns.RR, expiry time
 
 // Get retrieves all non-expired records matching the qname and qtype,
 // aggregated across all batches in insertion order.
-func (b *RRBuffer) Get(qname string, qtype uint16) []dns.RR {
+func (b *RRStore) Get(qname string, qtype uint16) []dns.RR {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
@@ -108,7 +108,7 @@ func (b *RRBuffer) Get(qname string, qtype uint16) []dns.RR {
 }
 
 // Delete removes all batches for the given (qname, qtype).
-func (b *RRBuffer) Delete(qname string, qtype uint16) {
+func (b *RRStore) Delete(qname string, qtype uint16) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -127,7 +127,7 @@ func (b *RRBuffer) Delete(qname string, qtype uint16) {
 // Returns the number of records that were in the removed batch, or 0 if no
 // matching batch was found. Exactly one batch is removed per call, so
 // two identical batches require two separate DeleteRecords calls.
-func (b *RRBuffer) DeleteRecords(qname string, qtype uint16, recordsToDelete []dns.RR) int {
+func (b *RRStore) DeleteRecords(qname string, qtype uint16, recordsToDelete []dns.RR) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -204,7 +204,7 @@ func rrEqual(a, b dns.RR) bool {
 }
 
 // cleanupExpired periodically removes expired batches.
-func (b *RRBuffer) cleanupExpired() {
+func (b *RRStore) cleanupExpired() {
 	ticker := time.NewTicker(b.cleanupInterval)
 	defer ticker.Stop()
 
@@ -236,7 +236,7 @@ func (b *RRBuffer) cleanupExpired() {
 }
 
 // Size returns the total number of live batches across all (qname, qtype) keys.
-func (b *RRBuffer) Size() int {
+func (b *RRStore) Size() int {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 

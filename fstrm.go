@@ -117,12 +117,12 @@ func (s *SharedServer) processFstrmFrame(f *FstrmFrame) (string, error) {
 				rr.Header().Ttl = s.defaultTTL
 			}
 		}
-		s.buffer.Add(qname, qtype, records, expiry, f.Replace)
+		s.store.Add(qname, qtype, records, expiry, f.Replace)
 		operationsCount.WithLabelValues("add", "framestreams", "success").Inc()
 		return fmt.Sprintf("Added %d records for %s/%s", len(records), qname, dns.TypeToString[qtype]), nil
 
 	case "delete":
-		deleted := s.buffer.DeleteRecords(qname, qtype, records)
+		deleted := s.store.DeleteRecords(qname, qtype, records)
 		operationsCount.WithLabelValues("remove", "framestreams", "success").Inc()
 		return fmt.Sprintf("Deleted %d records for %s/%s", deleted, qname, dns.TypeToString[qtype]), nil
 

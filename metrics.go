@@ -16,7 +16,7 @@ var (
 			Name:      "buffer_lookup_count_total",
 			Help:      "Number of buffer lookups for DNS query responses, labeled by hit/miss result and downstream rcode",
 		},
-		[]string{"result", "rcode"},
+		[]string{"result"},
 	)
 
 	operationsCount = prometheus.NewCounterVec(
@@ -28,9 +28,16 @@ var (
 		},
 		[]string{"operation", "protocol", "result"},
 	)
+	errorCount = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: plugin.Namespace,
+		Subsystem: pluginName,
+		Name:      "errors_total",
+		Help:      "Total errors returned by the downstream plugin.",
+	}, []string{"server"})
 )
 
 func init() {
 	prometheus.MustRegister(bufferLookupCount)
 	prometheus.MustRegister(operationsCount)
+	prometheus.MustRegister(errorCount)
 }
