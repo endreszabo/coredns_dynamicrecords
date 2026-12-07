@@ -28,10 +28,22 @@ options:
         default: present
     api_url:
         description:
-            - URL of the DynamicRecords API endpoint
+            - URL of a single DynamicRecords API endpoint
             - Should include protocol and port (e.g., https://localhost:8053)
+            - Either C(api_url) or C(api_urls) (or both) must be provided
         type: str
-        required: true
+        required: false
+    api_urls:
+        description:
+            - List of DynamicRecords API endpoints to update concurrently
+            - The operation is fanned out to all endpoints in parallel from a
+              single module invocation (e.g. every authoritative nameserver for an
+              ACME DNS-01 challenge), so total time is that of the slowest server
+              rather than the sum of all of them
+            - Merged with C(api_url) if both are given
+        type: list
+        elements: str
+        required: false
     records:
         description:
             - List of DNS records in RFC1035 zone file format
@@ -50,7 +62,9 @@ options:
     expiry:
         description:
             - Unix timestamp when records should expire
-            - If not specified, uses current time + TTL
+            - Optional. If omitted, the module computes it as current epoch + TTL,
+              where TTL is the C(ttl) parameter if set, otherwise the TTL of the
+              first record, otherwise 300 (the plugin's default_ttl).
         type: int
         required: false
     replace:
@@ -90,6 +104,29 @@ options:
             - Timeout for API requests in seconds
         type: int
         default: 30
+    health_check:
+        description:
+            - When C(true) (the default), the module probes the API's /health
+              endpoint before performing the operation, giving a clearer error if
+              the endpoint is unreachable.
+            - Set to C(false) to skip the probe and save one round trip per call.
+              Useful when talking to distant servers where latency dominates; the
+              health check and the operation already share one TLS connection.
+        type: bool
+        default: true
+        required: false
+    strict:
+        description:
+            - Controls the failure policy when fanning out to multiple endpoints.
+            - When C(true) (the default), the task fails if I(any) endpoint fails.
+              This is the safe choice for ACME DNS-01, where the CA may query any
+              authoritative nameserver and the record must be present on all of them.
+            - When C(false), the task fails only if I(all) endpoints fail; a partial
+              success is reported as changed. The per-server breakdown is always
+              available in the C(endpoint_results) return value.
+        type: bool
+        default: true
+        required: false
 notes:
     - Requires the requests library
     - All certificate paths must be accessible from the Ansible control node or target host
@@ -108,6 +145,17 @@ EXAMPLES = r'''
     client_cert: /etc/ssl/client.crt
     client_key: /etc/ssl/client.key
     ca_cert: /etc/ssl/ca.crt
+
+# Add an A record without expiry or ttl (expiry auto-computed as now + record TTL)
+- name: Add A record with auto-computed expiry
+  dynamicrecords_rrset:
+    api_url: https://dns-server:8053
+    records:
+      - "auto.example.com. 300 IN A 192.0.2.20"
+    client_cert: /etc/ssl/client.crt
+    client_key: /etc/ssl/client.key
+    ca_cert: /etc/ssl/ca.crt
+  # expiry omitted -> now + 300s (the record's TTL)
 
 # Add AAAA record with specific expiry
 - name: Add temporary IPv6 record
@@ -152,6 +200,19 @@ EXAMPLES = r'''
     client_key: /etc/ssl/client.key
     ca_cert: /etc/ssl/ca.crt
   # replace defaults to false — the token is appended as its own batch
+
+# ACME DNS-01: publish the token to every authoritative nameserver at once
+# (one task, concurrent fan-out — total time is that of the slowest server)
+- name: Publish ACME challenge on all nameservers
+  dynamicrecords_rrset:
+    api_urls: "{{ groups['dynrecords'] | map('regex_replace', '^(.*)$', 'https://vsh01.\\1.df.gl:8053') | list }}"
+    health_check: false
+    records:
+      - '_acme-challenge.example.com. 120 IN TXT "{{ acme_token }}"'
+    client_cert: /etc/ssl/client.crt
+    client_key: /etc/ssl/client.key
+    ca_cert: /etc/ssl/ca.crt
+  # strict defaults to true — the task fails if any nameserver could not be updated
 
 # Clean up exactly one ACME token after validation (leaves other tokens intact)
 - name: Remove ACME challenge token
@@ -220,14 +281,32 @@ record_count:
     returned: when state=present
     sample: 2
 api_response:
-    description: Full API response from the server
+    description: Full API response from the server (only when a single endpoint is targeted)
     type: dict
-    returned: on success
+    returned: on success with a single endpoint
     sample: {"status": "success", "message": "Added 2 records for web.example.com./A"}
+endpoint_results:
+    description: Per-endpoint outcome, keyed by API URL. Always present, including
+        for a single endpoint. (Not named C(results), which Ansible reserves.)
+    type: dict
+    returned: always
+    sample:
+        "https://ns1.example.com:8053":
+            ok: true
+            changed: true
+            message: "Added 1 records for _acme-challenge.example.com./TXT"
+            error: null
+        "https://ns2.example.com:8053":
+            ok: false
+            changed: false
+            message: ""
+            error: "Connection error: ..."
 '''
 
 import json
+import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     import requests
@@ -238,107 +317,117 @@ except ImportError:
 
 from ansible.module_utils.basic import AnsibleModule, missing_required_lib
 
+# Fallback TTL used for the computed expiry when neither the ttl parameter nor a
+# per-record TTL is available. Matches the plugin's default_ttl (setup.go).
+DEFAULT_TTL = 300
 
-def add_records(module, api_url, records, ttl, expiry, replace,
-                client_cert, client_key, ca_cert, validate_certs, timeout):
-    """Add records via the API (append or replace batch)"""
 
-    url = f"{api_url}/records"
+def effective_ttl(ttl, records):
+    """Determine the TTL used to compute a fallback expiry (now + ttl).
 
-    payload = {
-        "records": records,
-        "replace": replace,
-    }
-
+    Precedence: explicit ttl parameter, then the TTL parsed from the first
+    record (RFC1035 field index 1, e.g. "name. 300 IN A 192.0.2.10"), then
+    DEFAULT_TTL.
+    """
     if ttl is not None:
-        payload["ttl"] = ttl
-
-    if expiry is not None:
-        payload["expiry"] = expiry
+        return ttl
 
     try:
-        response = requests.post(
-            url,
-            json=payload,
-            cert=(client_cert, client_key),
-            verify=ca_cert if validate_certs else False,
-            timeout=timeout
-        )
-
-        response.raise_for_status()
-
-        result = response.json()
-        return True, result
-
-    except requests.exceptions.SSLError as e:
-        module.fail_json(msg=f"SSL/TLS error: {str(e)}")
-    except requests.exceptions.ConnectionError as e:
-        module.fail_json(msg=f"Connection error: {str(e)}")
-    except requests.exceptions.Timeout as e:
-        module.fail_json(msg=f"Request timeout: {str(e)}")
-    except requests.exceptions.HTTPError as e:
-        module.fail_json(msg=f"HTTP error: {e.response.status_code} - {e.response.text}")
-    except Exception as e:
-        module.fail_json(msg=f"Unexpected error: {str(e)}")
+        fields = records[0].split()
+        # name TTL IN TYPE rdata... -> TTL is field index 1
+        return int(fields[1])
+    except (IndexError, ValueError, TypeError):
+        return DEFAULT_TTL
 
 
-def delete_records(module, api_url, records,
-                   client_cert, client_key, ca_cert, validate_certs, timeout):
-    """Delete records via the API"""
+def build_session(client_cert, client_key, ca_cert, validate_certs):
+    """Create a requests.Session with mTLS configured once.
 
-    url = f"{api_url}/records/delete"
+    Reusing a single session across the health check and the actual operation
+    lets them share one TLS connection (HTTP keep-alive), avoiding a second
+    handshake per module call.
+    """
+    session = requests.Session()
+    session.cert = (client_cert, client_key)
+    session.verify = ca_cert if validate_certs else False
+    return session
 
-    payload = {
-        "records": records
+
+def format_request_error(e):
+    """Return a human-readable message for a requests/HTTP exception.
+
+    Unlike a fail_json helper, this only builds a string so it is safe to call
+    from worker threads; the main thread decides how to surface it.
+    """
+    if isinstance(e, requests.exceptions.SSLError):
+        return f"SSL/TLS error: {str(e)}"
+    if isinstance(e, requests.exceptions.ConnectionError):
+        return f"Connection error: {str(e)}"
+    if isinstance(e, requests.exceptions.Timeout):
+        return f"Request timeout: {str(e)}"
+    if isinstance(e, requests.exceptions.HTTPError):
+        return f"HTTP error: {e.response.status_code} - {e.response.text}"
+    return f"Unexpected error: {str(e)}"
+
+
+def process_server(api_url, state, records, ttl, expiry, replace, timeout,
+                   health_check, client_cert, client_key, ca_cert, validate_certs):
+    """Run the operation against a single endpoint.
+
+    Never raises: any failure is captured in the returned dict so it can be run
+    concurrently for many servers and aggregated by the caller. Each call uses
+    its own session (sessions are not safe to share across threads); the health
+    check and the operation share that one session's keep-alive connection.
+    """
+    api_url = api_url.rstrip('/')
+    outcome = {
+        'server': api_url,
+        'ok': False,
+        'changed': False,
+        'message': '',
+        'error': None,
     }
 
+    session = build_session(client_cert, client_key, ca_cert, validate_certs)
     try:
-        response = requests.delete(
-            url,
-            json=payload,
-            cert=(client_cert, client_key),
-            verify=ca_cert if validate_certs else False,
-            timeout=timeout
-        )
+        if health_check:
+            resp = session.get(f"{api_url}/health", timeout=timeout)
+            resp.raise_for_status()
 
-        response.raise_for_status()
+        if state == 'present':
+            payload = {"records": records, "replace": replace}
+            if ttl is not None:
+                payload["ttl"] = ttl
+            if expiry is not None:
+                payload["expiry"] = expiry
+            resp = session.post(f"{api_url}/records", json=payload, timeout=timeout)
+        else:
+            resp = session.delete(f"{api_url}/records/delete",
+                                  json={"records": records}, timeout=timeout)
 
-        result = response.json()
-        return True, result
-
-    except requests.exceptions.SSLError as e:
-        module.fail_json(msg=f"SSL/TLS error: {str(e)}")
-    except requests.exceptions.ConnectionError as e:
-        module.fail_json(msg=f"Connection error: {str(e)}")
-    except requests.exceptions.Timeout as e:
-        module.fail_json(msg=f"Request timeout: {str(e)}")
-    except requests.exceptions.HTTPError as e:
-        module.fail_json(msg=f"HTTP error: {e.response.status_code} - {e.response.text}")
+        resp.raise_for_status()
+        api_response = resp.json()
+        outcome['ok'] = True
+        outcome['changed'] = True
+        outcome['message'] = api_response.get(
+            'message',
+            'Records added successfully' if state == 'present' else 'Records deleted successfully')
+        outcome['api_response'] = api_response
     except Exception as e:
-        module.fail_json(msg=f"Unexpected error: {str(e)}")
+        outcome['error'] = format_request_error(e)
+        if not isinstance(e, requests.exceptions.RequestException):
+            outcome['exception'] = traceback.format_exc()
+    finally:
+        session.close()
 
-
-def check_health(api_url, client_cert, client_key, ca_cert, validate_certs, timeout):
-    """Check if the API is accessible"""
-    url = f"{api_url}/health"
-
-#    try:
-    response = requests.get(
-        url,
-        cert=(client_cert, client_key),
-        verify=ca_cert if validate_certs else False,
-        timeout=timeout
-    )
-    response.raise_for_status()
-    return True, response.json()
-#    except:
-#        return False, None
+    return outcome
 
 
 def run_module():
     module_args = dict(
         state=dict(type='str', default='present', choices=['present', 'absent']),
-        api_url=dict(type='str', required=True),
+        api_url=dict(type='str', required=False),
+        api_urls=dict(type='list', elements='str', required=False),
         records=dict(type='list', elements='str', required=True),
         ttl=dict(type='int', required=False),
         expiry=dict(type='int', required=False),
@@ -348,6 +437,8 @@ def run_module():
         ca_cert=dict(type='path', required=True),
         validate_certs=dict(type='bool', default=True),
         timeout=dict(type='int', default=30),
+        health_check=dict(type='bool', default=True),
+        strict=dict(type='bool', default=True),
     )
 
     result = dict(
@@ -359,7 +450,8 @@ def run_module():
 
     module = AnsibleModule(
         argument_spec=module_args,
-        supports_check_mode=True
+        supports_check_mode=True,
+        required_one_of=[['api_url', 'api_urls']],
     )
 
     if not HAS_REQUESTS:
@@ -367,7 +459,6 @@ def run_module():
                         exception=REQUESTS_IMPORT_ERROR)
 
     state = module.params['state']
-    api_url = module.params['api_url'].rstrip('/')
     records = module.params['records']
     ttl = module.params['ttl']
     expiry = module.params['expiry']
@@ -377,6 +468,25 @@ def run_module():
     ca_cert = module.params['ca_cert']
     validate_certs = module.params['validate_certs']
     timeout = module.params['timeout']
+    health_check = module.params['health_check']
+    strict = module.params['strict']
+
+    # Merge api_url and api_urls into a single de-duplicated, order-preserving list.
+    endpoints = []
+    for url in ([module.params['api_url']] if module.params['api_url'] else []) + \
+            (module.params['api_urls'] or []):
+        url = url.rstrip('/')
+        if url and url not in endpoints:
+            endpoints.append(url)
+
+    if not endpoints:
+        module.fail_json(msg="No API endpoints provided (set api_url and/or api_urls)")
+
+    # The server requires an expiry timestamp. When the user omits it, compute
+    # it from the current time plus the effective TTL (ttl param, else the
+    # first record's TTL, else DEFAULT_TTL).
+    if expiry is None:
+        expiry = int(time.time()) + effective_ttl(ttl, records)
 
     # Parse first record to extract qname and qtype for output
     # The API will validate and extract these values
@@ -389,49 +499,57 @@ def run_module():
         else:
             qname = "unknown"
             qtype = "unknown"
-    except:
+    except Exception:
         qname = "unknown"
         qtype = "unknown"
 
     result['qname'] = qname
     result['qtype'] = qtype
 
-    # Check API connectivity
-    healthy, health_data = check_health(api_url, client_cert, client_key,
-                                        ca_cert, validate_certs, timeout)
-    if not healthy:
-        module.fail_json(msg=f"Cannot connect to API at {api_url}. "
-                            "Check URL, certificates, and network connectivity.")
-
     if module.check_mode:
         result['changed'] = True
-        result['message'] = f"Would {'add' if state == 'present' else 'delete'} records for {qname}/{qtype}"
+        result['message'] = (f"Would {'add' if state == 'present' else 'delete'} "
+                             f"records for {qname}/{qtype} on {len(endpoints)} endpoint(s)")
         module.exit_json(**result)
 
+    # Fan out to every endpoint concurrently so total time is the slowest server
+    # rather than the sum of all of them (mirrors the Go client's fanout package).
+    outcomes = []
+    with ThreadPoolExecutor(max_workers=len(endpoints)) as executor:
+        futures = [
+            executor.submit(process_server, url, state, records, ttl, expiry,
+                            replace, timeout, health_check,
+                            client_cert, client_key, ca_cert, validate_certs)
+            for url in endpoints
+        ]
+        for future in futures:
+            outcomes.append(future.result())
+
+    outcomes.sort(key=lambda o: o['server'])
+    results_map = {o['server']: {k: v for k, v in o.items() if k != 'server'}
+                   for o in outcomes}
+    # NOTE: 'results' is a reserved key in Ansible module returns (used by the
+    # loop machinery), so expose the per-endpoint map under 'endpoint_results'.
+    result['endpoint_results'] = results_map
+
+    succeeded = [o for o in outcomes if o['ok']]
+    failed = [o for o in outcomes if not o['ok']]
+
+    result['changed'] = len(succeeded) > 0
     if state == 'present':
-        # Add records (append or replace batch)
-        success, api_response = add_records(
-            module, api_url, records, ttl, expiry, replace,
-            client_cert, client_key, ca_cert, validate_certs, timeout
-        )
+        result['record_count'] = len(records)
+    if len(endpoints) == 1 and outcomes[0].get('api_response') is not None:
+        # Preserve the single-endpoint return shape for backward compatibility.
+        result['api_response'] = outcomes[0]['api_response']
 
-        if success:
-            result['changed'] = True
-            result['message'] = api_response.get('message', 'Records added successfully')
-            result['record_count'] = len(records)
-            result['api_response'] = api_response
+    result['message'] = f"{len(succeeded)}/{len(outcomes)} endpoint(s) succeeded"
 
-    elif state == 'absent':
-        # Delete records
-        success, api_response = delete_records(
-            module, api_url, records,
-            client_cert, client_key, ca_cert, validate_certs, timeout
-        )
-
-        if success:
-            result['changed'] = True
-            result['message'] = api_response.get('message', 'Records deleted successfully')
-            result['api_response'] = api_response
+    # Failure policy: strict fails on any failure; otherwise only when all fail.
+    should_fail = bool(failed) if strict else (len(succeeded) == 0)
+    if should_fail:
+        detail = "; ".join(f"{o['server']}: {o['error']}" for o in failed)
+        module.fail_json(msg=f"{len(failed)}/{len(outcomes)} endpoint(s) failed: {detail}",
+                         **result)
 
     module.exit_json(**result)
 

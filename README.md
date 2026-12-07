@@ -51,7 +51,7 @@ example.com {
 - **cert**: Path to server TLS certificate (required)
 - **key**: Path to server TLS private key (required)
 - **ca**: Path to CA certificate for client verification (required)
-- **default_ttl**: Default TTL in seconds if not specified in API request (default: `300`)
+- **default_ttl**: TTL in seconds applied to submitted records whose TTL is `0` (default: `300`). It does not affect how long a batch is kept; that is set by each request's `expiry`.
 - **cleanup_interval**: How often the background goroutine scans for and removes expired batches, in seconds (default: `60`)
 
 ### Multiple Domains (Shared HTTP Server)
@@ -129,7 +129,7 @@ curl -X POST https://localhost:8053/records \
   --cacert ca.crt \
   -H "Content-Type: application/json" \
   -d '{
-    "ttl": 300,
+    "expiry": '$(date -d "+1 hour" +%s)',
     "records": [
       "test.example.com. 300 IN A 192.0.2.1",
       "test.example.com. 300 IN A 192.0.2.2"
@@ -144,19 +144,23 @@ curl -X POST https://localhost:8053/records \
   -H "Content-Type: application/json" \
   -d '{
     "replace": true,
-    "ttl": 300,
+    "expiry": '$(date -d "+1 hour" +%s)',
     "records": ["test.example.com. 300 IN A 192.0.2.1"]
   }'
 ```
+
+(`date -d` is GNU date; on macOS/BSD use `date -v+1H +%s`.)
 
 **Request Fields:**
 
 | Field | Required | Description |
 |-------|----------|-------------|
 | `records` | yes | Array of records in RFC1035 zone file format. All records must share the same qname and qtype. |
+| `expiry` | yes | Unix timestamp (seconds) at which this batch expires and stops being served. Requests without it are rejected with HTTP 400. |
 | `replace` | no | `false` (default): append as a new independent batch. `true`: discard all existing batches for this qname+qtype and store only this one. |
-| `ttl` | no | TTL override in seconds. Falls back to the TTL in the record, then `default_ttl`. |
-| `expiry` | no | Unix timestamp when this batch expires. Overrides `ttl` if both are given. |
+
+There is no `ttl` request field. The DNS TTL served to resolvers is the TTL written in
+each record; a record with TTL `0` gets `default_ttl`. Unknown JSON fields are ignored.
 
 **Success response:**
 
@@ -194,6 +198,13 @@ curl -X DELETE https://localhost:8053/records/delete \
 **Request Fields:**
 
 - `records` (required): Array of records in RFC1035 zone file format that identify the batch to remove. The batch must contain exactly these records (no more, no less). QName and QType are automatically extracted.
+
+Records are compared by their full presentation text, **TTL included**. Send the same
+records (with the same explicit TTL) that were added; a record added with TTL `0` was
+stored with `default_ttl` and must be deleted with that TTL.
+
+Deleting a batch that does not exist is not an error: the response is `ok: true` with
+`Deleted 0 records ...`, so delete calls are safe to repeat.
 
 **Success response:**
 
@@ -243,7 +254,6 @@ Each data frame contains a JSON object:
 ```json
 {
   "op":      "add",
-  "ttl":     300,
   "expiry":  1735689600,
   "replace": false,
   "records": ["svc.example.com. 60 IN A 10.0.0.1"]
@@ -254,19 +264,22 @@ Each data frame contains a JSON object:
 |-----------|----------|----------|-------------|
 | `op`      | string   | yes      | `"add"` or `"delete"` |
 | `records` | string[] | yes      | RFC1035 zone file records; all must share the same qname and qtype |
+| `expiry`  | int64    | `add`: yes | Unix timestamp (seconds) at which the batch expires. Ignored for `delete`. |
 | `replace` | bool     | no       | `op:"add"` only. `false` (default): append as new batch. `true`: replace all existing batches for this qname+qtype. |
-| `ttl`     | uint32   | no       | TTL override (seconds); falls back to record TTL then `default_ttl` |
-| `expiry`  | int64    | no       | Unix timestamp expiry; takes precedence over `ttl` |
+
+These are the fields of `protocol.FstrmFrame`. As with HTTPS, there is no `ttl` field: the
+served TTL comes from each record (TTL `0` → `default_ttl`), and `delete` matches records by
+their full text, TTL included.
 
 ### ACK/NACK responses
 
 After every data frame the server writes a JSON response directly on the connection:
 
 ```
-Client → DATA frame {"op":"add","records":["svc.example.com. 60 IN A 10.0.0.1"]}
+Client → DATA frame {"op":"add","expiry":1735689600,"records":["svc.example.com. 60 IN A 10.0.0.1"]}
 Server → {"ok":true,"message":"Added 1 records for svc.example.com./A"}
 
-Client → DATA frame {"op":"add","records":["bad record"]}
+Client → DATA frame {"op":"add","expiry":1735689600,"records":["bad record"]}
 Server → {"ok":false,"error":"invalid record \"bad record\": dns: bad A A"}
 
 Client → CONTROL_STOP
@@ -278,25 +291,36 @@ Responses are newline-delimited JSON written on the same TLS connection. The Fra
 ### Example client (Go)
 
 ```go
-conn, _ := tls.Dial("tcp", "localhost:8054", tlsConfig) // tlsConfig with client cert
+import "github.com/endreszabo/coredns_dynamicrecords/protocol" // stdlib-only wire types
+
+tlsConfig.NextProtos = []string{protocol.FstrmALPN} // required: the listener only speaks ALPN "fstrm"
+conn, _ := tls.Dial("tcp", "localhost:8054", tlsConfig) // tlsConfig with client cert + CA
 w, _ := framestream.NewWriter(conn, &framestream.WriterOptions{
-    ContentTypes:  [][]byte{[]byte("application/x-dynamicrecords")},
+    ContentTypes:  [][]byte{[]byte(protocol.FstrmContentType)},
     Bidirectional: true,
 })
-dec := json.NewDecoder(conn)
 
-frame, _ := json.Marshal(map[string]any{
-    "op":      "add",
-    "records": []string{"svc.example.com. 60 IN A 10.0.0.1"},
+frame, _ := json.Marshal(protocol.FstrmFrame{
+    Op:      "add",
+    Expiry:  time.Now().Add(time.Hour).Unix(),
+    Records: []string{"svc.example.com. 60 IN A 10.0.0.1"},
 })
 w.WriteFrame(frame)
 w.Flush() // required — WriteFrame buffers internally
 
-var ack map[string]any
-dec.Decode(&ack) // {"ok":true,"message":"..."}
+// Read the ACK line byte by byte (or with a reader that does not buffer past
+// '\n'): a buffered json.Decoder could swallow the CONTROL_FINISH frame that
+// w.Close() needs to read from the same connection.
+ack := readLine(conn) // {"ok":true,"message":"..."}
+var resp protocol.APIResponse
+json.Unmarshal(ack, &resp)
 
 w.Close() // sends CONTROL_STOP, waits for CONTROL_FINISH
 ```
+
+The `protocol` package (`FstrmALPN`, `FstrmContentType`, `FstrmFrame`, `APIResponse`)
+depends only on the Go standard library, so clients can import it without pulling in
+CoreDNS.
 
 ## mTLS Setup
 
@@ -308,19 +332,23 @@ openssl genrsa -out ca.key 4096
 openssl req -new -x509 -days 3650 -key ca.key -out ca.crt \
   -subj "/CN=DynamicRecords CA"
 
-# Generate server certificate
+# Generate server certificate. List every name/IP clients use to reach the
+# server in subjectAltName: Go clients (drctl, cert-manager-webhook-dynamicrecords)
+# ignore the Common Name and reject certificates without a matching SAN.
 openssl genrsa -out server.key 4096
 openssl req -new -key server.key -out server.csr \
   -subj "/CN=localhost"
 openssl x509 -req -days 365 -in server.csr -CA ca.crt -CAkey ca.key \
-  -CAcreateserial -out server.crt
+  -CAcreateserial -out server.crt \
+  -extfile <(printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth")
 
 # Generate client certificate
 openssl genrsa -out client.key 4096
 openssl req -new -key client.key -out client.csr \
   -subj "/CN=api-client"
 openssl x509 -req -days 365 -in client.csr -CA ca.crt -CAkey ca.key \
-  -CAcreateserial -out client.crt
+  -CAcreateserial -out client.crt \
+  -extfile <(printf "extendedKeyUsage=clientAuth")
 ```
 
 ## Building the Plugin
@@ -352,22 +380,23 @@ A pre-built Grafana dashboard is available in the `examples/` directory to help 
 
 ### ACME DNS-01 Wildcard Challenges
 
-Wildcard certificates require two simultaneous `_acme-challenge` TXT tokens when two
-cert-renewal jobs run concurrently. With the default append semantics, each job publishes
-its own batch without disturbing the other:
+A certificate for both `example.com` and `*.example.com` needs two `_acme-challenge` TXT
+tokens on the same name at the same time (likewise when two renewal jobs run
+concurrently). With the default append semantics, each token is published as its own batch
+without disturbing the other:
 
 ```bash
 # Job 1 — publishes token1
 curl -X POST https://localhost:8053/records \
   --cert client.crt --key client.key --cacert ca.crt \
   -H "Content-Type: application/json" \
-  -d '{"ttl":120,"records":["_acme-challenge.example.com. 120 IN TXT \"token1\""]}'
+  -d '{"expiry":'$(date -d "+1 hour" +%s)',"records":["_acme-challenge.example.com. 120 IN TXT \"token1\""]}'
 
 # Job 2 — publishes token2 (token1 is still there)
 curl -X POST https://localhost:8053/records \
   --cert client.crt --key client.key --cacert ca.crt \
   -H "Content-Type: application/json" \
-  -d '{"ttl":120,"records":["_acme-challenge.example.com. 120 IN TXT \"token2\""]}'
+  -d '{"expiry":'$(date -d "+1 hour" +%s)',"records":["_acme-challenge.example.com. 120 IN TXT \"token2\""]}'
 
 # Both tokens are served; after validation each job removes only its own token:
 curl -X DELETE https://localhost:8053/records/delete \
@@ -401,9 +430,27 @@ curl -X POST https://localhost:8053/records \
   --cert client.crt --key client.key --cacert ca.crt \
   -H "Content-Type: application/json" \
   -d '{
+    "expiry": '$(date -d "+5 minutes" +%s)',
     "records": ["api.service.local. 30 IN SRV 10 60 8080 server1.local."]
   }'
 ```
+
+Re-register periodically (before `expiry`) to keep the record alive; a service that stops
+heartbeating drops out of DNS automatically.
+
+## Clients
+
+- **drctl** (`client/`): command-line client for both transports (`add`, `delete`,
+  `stream`, `health`), fanning out to several servers at once.
+- **Ansible module** (`ansible/`): `dynamicrecords_rrset` for playbook-driven record
+  management.
+- **cert-manager-webhook-dynamicrecords**: cert-manager ACME DNS-01 solver. It publishes
+  challenge TXT records to every listed server over `https://` or `fstrm://` endpoints,
+  authenticating with a client certificate from a Kubernetes Secret (`tls.crt`, `tls.key`,
+  `ca.crt`), and removes exactly its own record on cleanup.
+
+Each CoreDNS instance keeps its own in-memory buffer, so clients must send every change
+to every authoritative server that should serve it.
 
 ## Security Considerations
 
@@ -596,7 +643,7 @@ curl https://localhost:8053/metrics \
 ### Records not being served
 
 1. Check buffer contents via health endpoint
-2. Verify records haven't expired
+2. Verify records haven't expired (`expiry` is a Unix timestamp in seconds, not a duration)
 3. Ensure qname matches exactly (including trailing dot)
 4. Confirm downstream plugin returns NODATA or NXDOMAIN
 5. Check CoreDNS logs for errors
@@ -611,7 +658,7 @@ curl https://localhost:8053/metrics \
 ### FrameStreams connection failures
 
 1. Verify `fstrm_addr` is set in the Corefile
-2. Confirm the client uses ALPN `fstrm` and content-type `application/x-dynamicrecords`
+2. Confirm the client uses ALPN `fstrm` and content-type `application/x-dynamicrecords` (an `fstrm` client pointed at the HTTPS port fails ALPN negotiation)
 3. Check that the client calls `Flush()` after each `WriteFrame`
 4. Review CoreDNS logs for handshake errors
 

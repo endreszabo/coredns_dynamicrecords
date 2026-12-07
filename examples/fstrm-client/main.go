@@ -18,12 +18,22 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"time"
 
 	framestream "github.com/farsightsec/golang-framestream"
 
 	"github.com/endreszabo/coredns_dynamicrecords/protocol"
+)
+
+// Deadlines are applied to the raw conn per phase rather than through the
+// framestream Timeout option: the library installs deadlines on the shared
+// conn during the handshake and never clears the read side afterwards, which
+// makes the raw-conn ACK reads below fail once the handshake deadline passes.
+const (
+	handshakeTimeout = 10 * time.Second
+	ackTimeout       = 10 * time.Second
 )
 
 func main() {
@@ -55,14 +65,15 @@ func main() {
 	//   client → CONTROL_READY {content-type}
 	//   server → CONTROL_ACCEPT {content-type}
 	//   client → CONTROL_START
+	conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	w, err := framestream.NewWriter(conn, &framestream.WriterOptions{
 		ContentTypes:  [][]byte{[]byte(protocol.FstrmContentType)},
 		Bidirectional: true,
-		Timeout:       10 * time.Second,
 	})
 	if err != nil {
 		log.Fatalf("FrameStreams handshake: %v", err)
 	}
+	conn.SetDeadline(time.Time{})
 	log.Printf("handshake complete (content-type: %s)", w.ContentType())
 
 	// conn is used directly as the ACK reader.  readACK reads one byte at a
@@ -101,6 +112,7 @@ func main() {
 	})
 
 	// Send CONTROL_STOP and wait for the server's CONTROL_FINISH.
+	conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	if err := w.Close(); err != nil {
 		log.Fatalf("close: %v", err)
 	}
@@ -108,13 +120,15 @@ func main() {
 }
 
 // send marshals a frame, writes it (flushing immediately), then reads and
-// prints the server's ACK/NACK response.
-func send(w *framestream.Writer, ackReader io.Reader, frame protocol.FstrmFrame) {
+// prints the server's ACK/NACK response. Each exchange carries its own
+// deadline, cleared afterwards so an idle connection is never killed.
+func send(w *framestream.Writer, ackReader net.Conn, frame protocol.FstrmFrame) {
 	data, err := json.Marshal(frame)
 	if err != nil {
 		log.Fatalf("marshal frame: %v", err)
 	}
 
+	ackReader.SetWriteDeadline(time.Now().Add(ackTimeout))
 	if _, err := w.WriteFrame(data); err != nil {
 		log.Fatalf("WriteFrame: %v", err)
 	}
@@ -124,10 +138,12 @@ func send(w *framestream.Writer, ackReader io.Reader, frame protocol.FstrmFrame)
 		log.Fatalf("Flush: %v", err)
 	}
 
+	ackReader.SetReadDeadline(time.Now().Add(ackTimeout))
 	ack, err := readACK(ackReader)
 	if err != nil {
 		log.Fatalf("read ACK: %v", err)
 	}
+	ackReader.SetDeadline(time.Time{})
 
 	if ack.OK {
 		log.Printf("ACK  op=%-6s %s", frame.Op, ack.Message)

@@ -19,6 +19,15 @@ const FstrmContentType = protocol.FstrmContentType
 // FstrmFrame is a type alias for protocol.FstrmFrame.
 type FstrmFrame = protocol.FstrmFrame
 
+// Deadlines are applied to the raw conn per phase rather than through the
+// framestream Timeout option: the library installs deadlines on the shared
+// conn during the handshake and never clears the write side afterwards, which
+// makes the raw-conn ACK writes below fail once the handshake deadline passes.
+var (
+	fstrmHandshakeTimeout = 10 * time.Second
+	fstrmACKWriteTimeout  = 10 * time.Second
+)
+
 // acceptFstrmConns accepts incoming FrameStreams TLS connections and dispatches
 // each one to a handler goroutine.
 func (s *SharedServer) acceptFstrmConns(ln net.Listener) {
@@ -36,21 +45,36 @@ func (s *SharedServer) acceptFstrmConns(ln net.Listener) {
 // NewReader performs the bidirectional handshake (READY → ACCEPT → START).
 // After each data frame the server writes a JSON ACK/NACK directly on conn
 // (the library only uses the write side for ACCEPT and FINISH, both outside
-// the data loop, so there is no conflict).
+// the data loop, so there is no conflict). Reads are left without a deadline
+// once the handshake is done, so idle connections are not killed.
 func (s *SharedServer) handleFstrmConn(conn net.Conn) {
 	defer conn.Close()
 
+	conn.SetDeadline(time.Now().Add(fstrmHandshakeTimeout))
 	r, err := framestream.NewReader(conn, &framestream.ReaderOptions{
 		ContentTypes:  [][]byte{[]byte(FstrmContentType)},
 		Bidirectional: true,
-		Timeout:       10 * time.Second,
 	})
 	if err != nil {
 		fmt.Printf("dynamicrecords: fstrm handshake from %s: %v\n", conn.RemoteAddr(), err)
 		return
 	}
+	conn.SetDeadline(time.Time{})
 
 	enc := json.NewEncoder(conn)
+	// writeACK sends one JSON response under a bounded write deadline. A client
+	// that cannot be acknowledged cannot be served, so a failure ends the
+	// connection rather than being swallowed.
+	writeACK := func(resp APIResponse) error {
+		conn.SetWriteDeadline(time.Now().Add(fstrmACKWriteTimeout))
+		if err := enc.Encode(resp); err != nil {
+			fmt.Printf("dynamicrecords: fstrm ACK to %s: %v\n", conn.RemoteAddr(), err)
+			return err
+		}
+		conn.SetWriteDeadline(time.Time{})
+		return nil
+	}
+
 	buf := make([]byte, framestream.DEFAULT_MAX_PAYLOAD_SIZE)
 	for {
 		n, err := r.ReadFrame(buf)
@@ -63,15 +87,20 @@ func (s *SharedServer) handleFstrmConn(conn net.Conn) {
 
 		var f FstrmFrame
 		if err := json.Unmarshal(buf[:n], &f); err != nil {
-			enc.Encode(APIResponse{OK: false, Error: err.Error()})
+			if writeACK(APIResponse{OK: false, Error: err.Error()}) != nil {
+				return
+			}
 			continue
 		}
 
 		msg, err := s.processFstrmFrame(&f)
 		if err != nil {
-			enc.Encode(APIResponse{OK: false, Error: err.Error()})
+			err = writeACK(APIResponse{OK: false, Error: err.Error()})
 		} else {
-			enc.Encode(APIResponse{OK: true, Message: msg})
+			err = writeACK(APIResponse{OK: true, Message: msg})
+		}
+		if err != nil {
+			return
 		}
 	}
 }
